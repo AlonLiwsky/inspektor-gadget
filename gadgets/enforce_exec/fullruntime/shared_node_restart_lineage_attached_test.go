@@ -90,22 +90,25 @@ func (s *sharedRestartServer) do(t *testing.T) int {
 }
 
 // TestSharedNodeRestartLineageAttached (SUB-10297, investigation): ENTRY is
-// inferred from a task without a TASK on an owned route. This shows what a
-// node restart (the agent's restart: the in-kernel state dies with the
-// collection and a new node starts with fresh maps) does to the tasks of a
-// container that keeps running.
+// inferred from a task without a TASK on an OWNED route. This shows what a
+// node restart does to the tasks of a container that keeps running: node 1
+// stops (its maps, so every TASK, die with it) and node 2 starts with fresh
+// maps, binds the same running init and publishes again.
 //
-// Node 1 binds a cgroup (a bash command-pipe init), publishes and adopts
-// the init; the init starts a long-lived server P (an owned birth). Node 1
-// stops; while no node runs, the init starts a second server Q. Node 2
-// starts, binds the same running init and publishes: its root-task adoption
-// must adopt every task of the cgroup (init, P, Q). Then P and Q (tasks
-// born before node 2) fork and exec: every fork and exec must succeed and
-// count as an owned attempt, never ENTRY. A host task joining the cgroup is
-// then ENTRY (control). Strict and Audit.
+//   - init-only: the cgroup holds only the init process. Node 2's root-task
+//     adoption adopts every task of the cgroup (each gets a TASK), and the
+//     init's later forks and execs are owned attempts, never ENTRY. A host
+//     task that joins the cgroup is ENTRY (control).
+//   - children: the init started a long-lived child P under node 1, and a
+//     second one, Q, while no node ran. Node 2's adoption is refused
+//     (AdoptionIdentity: every task of the cgroup must be a thread of the
+//     init), so the route never becomes OWNED and no task of the cgroup can
+//     count as ENTRY: the forks and execs of P and Q add no ENTRY (Strict:
+//     the route stays latched; Audit: it is withdrawn).
 //
-// Environment: as TestSharedNodeFailClosedHealthAttached (IG_SHARED_M4_OBJECT,
-// IG_SHARED_M4_CGROUP_ROOT, IG_SHARED_M4_HANDLER_SYMBOL).
+// So no managed task reaches an OWNED route without its TASK. Strict and
+// Audit. Environment: as TestSharedNodeFailClosedHealthAttached
+// (IG_SHARED_M4_OBJECT, IG_SHARED_M4_CGROUP_ROOT).
 func TestSharedNodeRestartLineageAttached(t *testing.T) {
 	object, root := os.Getenv("IG_SHARED_M4_OBJECT"), os.Getenv("IG_SHARED_M4_CGROUP_ROOT")
 	if object == "" || root == "" {
@@ -121,6 +124,7 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 		t.Fatal(err)
 	}
 	const interval = 200 * time.Millisecond
+	const ten = "for i in 1 2 3 4 5 6 7 8 9 10; do /bin/true || exit 1; done"
 	configure := func(c *SharedNodeConfig) { c.FailClosedPollInterval = interval }
 	health := func(t *testing.T, node *NodeEnforcer, label string) SharedFailClosedHealth {
 		t.Helper()
@@ -129,29 +133,18 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: FailClosedHealth: %v", label, err)
 		}
-		t.Logf("%s: state %v ENTRY %d attempts %v counters %v", label, h.State, h.Counters[FailClosedRateEntry], h.Attempts, h.Counters)
+		t.Logf("%s: state %v ENTRY %d ADMISSION %d attempts %v counters %v", label, h.State, h.Counters[FailClosedRateEntry], h.Counters[FailClosedRateAdmission], h.Attempts, h.Counters)
 		return h
 	}
-	adopted := func(t *testing.T, gcVar func(string) *ebpf.Map, slot uint32) sharedProductAdoptState {
-		t.Helper()
-		raw, err := gcVar("opaque_real_adopt_state").LookupBytes(slot)
-		if err != nil {
-			t.Fatal(err)
-		}
-		st, err := decodeSharedProductAdoptState(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return st
-	}
 	for _, tc := range []struct {
-		name  string
-		mode  fullpolicy.Mode
-		entry int // exit code of the control ENTRY exec
-	}{{"strict", fullpolicy.Enforce, 126}, {"audit", fullpolicy.Audit, 0}} {
-		t.Run(tc.name, func(t *testing.T) {
+		mode     fullpolicy.Mode
+		children bool
+	}{{fullpolicy.Enforce, false}, {fullpolicy.Audit, false}, {fullpolicy.Enforce, true}, {fullpolicy.Audit, true}} {
+		name := map[fullpolicy.Mode]string{fullpolicy.Enforce: "strict", fullpolicy.Audit: "audit"}[tc.mode]
+		shape := map[bool]string{false: "init-only", true: "children"}[tc.children]
+		t.Run(name+"/"+shape, func(t *testing.T) {
 			env := &sharedM4Env{t: t, root: root}
-			path := env.cgroup("restart-" + tc.name)
+			path := env.cgroup("restart-" + name + "-" + shape)
 			base := t.TempDir()
 			script := filepath.Join(base, "server.sh")
 			if err := os.WriteFile(script, []byte(sharedRestartServerScript), 0o644); err != nil {
@@ -159,35 +152,41 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 			}
 			p, q := newSharedRestartServer(t, base, "p"), newSharedRestartServer(t, base, "q")
 			init := startSharedPipeInitShell(t, path, "ig15-g019-m4-restart-init", "/bin/bash")
-			policy := func() SharedBindingPolicy {
-				return SharedBindingPolicy{Source: sharedM4Policy("restart-"+tc.name, "1", tc.mode, fullpolicy.Deny), Container: "restart"}
+			policy := SharedBindingPolicy{Source: sharedM4Policy("restart-"+name, "1", tc.mode, fullpolicy.Deny), Container: "restart"}
+			bind := func(node *NodeEnforcer, ctx context.Context) *BindingSession {
+				s, err := node.Bind(ctx, SharedBindingConfig{CgroupID: init.ino, InitHostPID: uint32(init.cmd.Process.Pid), Acquire: init.acquire})
+				if err != nil {
+					t.Fatalf("Bind: %v", err)
+				}
+				return s
 			}
 
-			// Node 1: adopt the init, start P, P forks and execs.
+			// Node 1: adopt the init; its births are owned.
 			node1, gc1, ctx1 := startSharedCandidateNode(t, object, "IG_SHARED_M4_HANDLER_SYMBOL", nil, configure)
-			s1, err := node1.Bind(ctx1, SharedBindingConfig{CgroupID: init.ino, InitHostPID: uint32(init.cmd.Process.Pid), Acquire: init.acquire})
-			if err != nil {
-				t.Fatalf("node 1 Bind: %v", err)
-			}
-			if _, err := s1.Publish(ctx1, policy()); err != nil {
+			s1 := bind(node1, ctx1)
+			if _, err := s1.Publish(ctx1, policy); err != nil {
 				t.Fatalf("node 1 publish (adoption): %v", err)
 			}
 			sharedM4RequireAdopted(t, gc1, s1.Inspect().RouteSlot)
-			p.spawn(t, ctx1, init, script)
-			if n := p.do(t); n != 10 {
-				t.Fatalf("node 1: P ran %d of 10", n)
+			if out, code, err := init.run(ctx1, ten); err != nil || code != 0 {
+				t.Fatalf("node 1: init births %q %d %v", out, code, err)
+			}
+			if tc.children {
+				p.spawn(t, ctx1, init, script)
+				if n := p.do(t); n != 10 {
+					t.Fatalf("node 1: P ran %d of 10", n)
+				}
 			}
 			if h := health(t, node1, "node 1"); h.Counters[FailClosedRateEntry] != 0 {
-				t.Fatalf("node 1: ENTRY %d, want 0 (P is an owned birth)", h.Counters[FailClosedRateEntry])
+				t.Fatalf("node 1: ENTRY %d, want 0", h.Counters[FailClosedRateEntry])
 			}
 
-			// Restart: node 1 stops (its maps die); Q is born with no node.
+			// Restart: node 1 stops and its maps die. Q is born with no node.
 			if err := node1.StopNode(context.WithoutCancel(ctx1)); err != nil {
 				t.Fatalf("node 1 StopNode: %v", err)
 			}
-			q.spawn(t, context.Background(), init, script)
-			if n := p.do(t); n != 10 {
-				t.Fatalf("no node: P ran %d of 10", n)
+			if tc.children {
+				q.spawn(t, context.Background(), init, script)
 			}
 			threads, err := os.ReadFile(filepath.Join(path, "cgroup.threads"))
 			if err != nil {
@@ -195,56 +194,62 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 			}
 			tasks := len(strings.Fields(string(threads)))
 
-			// Node 2: bind the running init again; adoption takes the cgroup.
+			// Node 2: bind the running init again and publish.
 			node2, gc2, ctx2 := startSharedCandidateNode(t, object, "IG_SHARED_M4_HANDLER_SYMBOL", nil, configure)
 			defer func() {
 				if err := node2.StopNode(context.WithoutCancel(ctx2)); err != nil {
 					t.Errorf("node 2 StopNode: %v", err)
 				}
 			}()
-			mapOf := func(name string) *ebpf.Map {
-				value, _ := gc2.GetVar(operators.MapPrefix + name)
-				m, _ := value.(*ebpf.Map)
-				if m == nil {
-					t.Fatalf("map %s not published", name)
+			// Empty the cgroup before node 2 stops (a latched Strict route
+			// is held until its cgroup is empty).
+			defer func() { init.stop(); sharedM4KillCgroup(path); env.waitEmpty(path) }()
+			s2 := bind(node2, ctx2)
+			_, err = s2.Publish(ctx2, policy)
+			if tc.children {
+				var refused *ErrSharedAdoptionRefused
+				if !errors.As(err, &refused) || refused.Reason != AdoptionRefusedIdentity || refused.Audit != (tc.mode == fullpolicy.Audit) {
+					t.Fatalf("node 2 publish with %d tasks (init, P, Q): %v, want an %s AdoptionIdentity refusal", tasks, err, name)
 				}
-				return m
+				t.Logf("node 2: adoption of the running cgroup (%d tasks: init, P, Q) refused: %v", tasks, err)
+				before := health(t, node2, "node 2 after the refused adoption")
+				ran := map[string]int{"p": p.do(t), "q": q.do(t)}
+				after := health(t, node2, "node 2 after P and Q")
+				t.Logf("node 2: P ran %d of 10, Q ran %d of 10 (route not OWNED)", ran["p"], ran["q"])
+				if d := after.Counters[FailClosedRateEntry] - before.Counters[FailClosedRateEntry]; d != 0 {
+					t.Fatalf("node 2: ENTRY +%d from tasks of a refused adoption, want 0", d)
+				}
+				t.Logf("RESTART-LINEAGE %s/%s: adoption refused (AdoptionIdentity), ENTRY +0, ADMISSION +%d", name, shape,
+					after.Counters[FailClosedRateAdmission]-before.Counters[FailClosedRateAdmission])
+				return
 			}
-			s2, err := node2.Bind(ctx2, SharedBindingConfig{CgroupID: init.ino, InitHostPID: uint32(init.cmd.Process.Pid), Acquire: init.acquire})
 			if err != nil {
-				t.Fatalf("node 2 Bind: %v", err)
+				t.Fatalf("node 2 publish (adoption of the running init): %v", err)
 			}
-			if _, err := s2.Publish(ctx2, policy()); err != nil {
-				t.Fatalf("node 2 publish (adoption of the running cgroup): %v", err)
+			value, _ := gc2.GetVar(operators.MapPrefix + "se_opaque_keys")
+			keysMap, _ := value.(*ebpf.Map)
+			if keysMap == nil {
+				t.Fatal("se_opaque_keys not published")
 			}
-			st := adopted(t, mapOf, s2.Inspect().RouteSlot)
-			t.Logf("node 2 adoption: %d tasks in cgroup.threads; adopted %d iterated %d missed %d bad %d", tasks, st.Adopted, st.Iterated, st.Missed, st.Bad)
-			if st.Adopting != 0 || st.Adopted != uint32(tasks) || st.Iterated != uint32(tasks) || st.Missed != 0 || st.Bad != 0 {
-				t.Fatalf("node 2 adoption %+v: want every one of the %d tasks adopted", st, tasks)
-			}
+			sharedM4RequireAdopted(t, gc2, s2.Inspect().RouteSlot)
 			var keys int
 			var physical, locator uint64
-			for it := mapOf("se_opaque_keys").Iterate(); it.Next(&physical, &locator); {
+			for it := keysMap.Iterate(); it.Next(&physical, &locator); {
 				keys++
 			}
-			t.Logf("node 2: %d TASK keys after adoption", keys)
 			if keys != tasks {
-				t.Fatalf("node 2: %d TASK keys, want one per task (%d)", keys, tasks)
+				t.Fatalf("node 2: %d TASK keys, want one per task of the cgroup (%d)", keys, tasks)
 			}
 			before := health(t, node2, "node 2 after adoption")
-
-			// P (born under node 1) and Q (born with no node) fork and exec.
-			for _, srv := range []*sharedRestartServer{p, q, p, q} {
-				if n := srv.do(t); n != 10 {
-					t.Fatalf("node 2: %s ran %d of 10", filepath.Base(srv.dir), n)
-				}
+			if out, code, err := init.run(ctx2, ten); err != nil || code != 0 {
+				t.Fatalf("node 2: init births %q %d %v", out, code, err)
 			}
-			after := health(t, node2, "node 2 after P and Q")
+			after := health(t, node2, "node 2 after the init's births")
 			if d := after.Counters[FailClosedRateEntry] - before.Counters[FailClosedRateEntry]; d != 0 {
-				t.Fatalf("node 2: ENTRY +%d from tasks born before the restart, want 0 (lost lineage)", d)
+				t.Fatalf("node 2: ENTRY +%d from the re-adopted init, want 0 (lost lineage)", d)
 			}
-			if d := after.Attempts[0] - before.Attempts[0]; d < 40 {
-				t.Fatalf("node 2: %d owned birth attempts (opaque_real_attempts[0]), want >= 40", d)
+			if d := after.Attempts[0] - before.Attempts[0]; d < 11 {
+				t.Fatalf("node 2: %d owned birth attempts (opaque_real_attempts[0]), want >= 11", d)
 			}
 
 			// Control: a host task joining the cgroup is ENTRY.
@@ -257,14 +262,15 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 					code = exit.ExitCode()
 				}
 			}
-			if code != tc.entry {
-				t.Fatalf("control ENTRY exec: exit %d (%q %v), want %d", code, out, err, tc.entry)
+			if want := map[fullpolicy.Mode]int{fullpolicy.Enforce: 126, fullpolicy.Audit: 0}[tc.mode]; code != want {
+				t.Fatalf("control ENTRY exec: exit %d (%q %v), want %d", code, out, err, want)
 			}
 			ctl := health(t, node2, "node 2 after the control")
 			if d := ctl.Counters[FailClosedRateEntry] - after.Counters[FailClosedRateEntry]; d != 1 {
 				t.Fatalf("control: ENTRY +%d, want 1", d)
 			}
-			t.Logf("RESTART-LINEAGE %s: %d tasks adopted by node 2, P and Q 40/40, ENTRY +0; control ENTRY +1", tc.name, st.Adopted)
+			t.Logf("RESTART-LINEAGE %s/%s: %d task(s) re-adopted with a TASK each, %d owned births, ENTRY +0; control ENTRY +1",
+				name, shape, keys, after.Attempts[0]-before.Attempts[0])
 		})
 	}
 }
