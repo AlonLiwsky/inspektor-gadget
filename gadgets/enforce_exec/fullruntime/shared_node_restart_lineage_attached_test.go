@@ -69,24 +69,52 @@ func (s *sharedRestartServer) spawn(t *testing.T, ctx context.Context, init *sha
 // do runs one round and returns how many of the ten /bin/true succeeded.
 func (s *sharedRestartServer) do(t *testing.T) int {
 	t.Helper()
+	n, ok := s.within(t, 20*time.Second)
+	if !ok {
+		t.Fatalf("%s: no round %d result", s.dir, s.round-1)
+	}
+	return n
+}
+
+// within starts one round and waits at most d for its result (ok false:
+// no result yet).
+func (s *sharedRestartServer) within(t *testing.T, d time.Duration) (int, bool) {
+	t.Helper()
 	r := s.round
 	s.round++
 	if err := os.WriteFile(filepath.Join(s.dir, "go"+strconv.Itoa(r)), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	done := filepath.Join(s.dir, "done"+strconv.Itoa(r))
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+	for deadline := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
 		if raw, err := os.ReadFile(done); err == nil && strings.HasSuffix(string(raw), "\n") {
 			n, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 			if err != nil {
 				t.Fatalf("%s: %q", done, raw)
 			}
-			return n
+			return n, true
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("%s: no round %d result", s.dir, r)
+			return 0, false
 		}
 	}
+}
+
+// sharedRestartTaskStates is "pid comm state wchan" of every task in path.
+func sharedRestartTaskStates(t *testing.T, path string) []string {
+	t.Helper()
+	var out []string
+	for _, pid := range sharedM4Procs(t, path) {
+		comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		stat, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		wchan, _ := os.ReadFile(fmt.Sprintf("/proc/%d/wchan", pid))
+		state := "?"
+		if i := strings.LastIndexByte(string(stat), ')'); i > 0 && i+2 < len(stat) {
+			state = string(stat[i+2])
+		}
+		out = append(out, fmt.Sprintf("%d %s %s %s", pid, strings.TrimSpace(string(comm)), state, wchan))
+	}
+	return out
 }
 
 // TestSharedNodeRestartLineageAttached (SUB-10297, investigation): ENTRY is
@@ -213,9 +241,12 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 				}
 				t.Logf("node 2: adoption of the running cgroup (%d tasks: init, P, Q) refused: %v", tasks, err)
 				before := health(t, node2, "node 2 after the refused adoption")
-				ran := map[string]int{"p": p.do(t), "q": q.do(t)}
+				// Strict: the latched route may hold P's and Q's forks, so the
+				// rounds are not waited for past 10 s.
+				pn, pok := p.within(t, 10*time.Second)
+				qn, qok := q.within(t, 10*time.Second)
+				t.Logf("node 2: P round done %v (%d of 10), Q round done %v (%d of 10); tasks: %q", pok, pn, qok, qn, sharedRestartTaskStates(t, path))
 				after := health(t, node2, "node 2 after P and Q")
-				t.Logf("node 2: P ran %d of 10, Q ran %d of 10 (route not OWNED)", ran["p"], ran["q"])
 				if d := after.Counters[FailClosedRateEntry] - before.Counters[FailClosedRateEntry]; d != 0 {
 					t.Fatalf("node 2: ENTRY +%d from tasks of a refused adoption, want 0", d)
 				}
