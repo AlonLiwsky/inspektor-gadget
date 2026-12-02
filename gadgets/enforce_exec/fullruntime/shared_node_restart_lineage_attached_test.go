@@ -157,11 +157,12 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 	health := func(t *testing.T, node *NodeEnforcer, label string) SharedFailClosedHealth {
 		t.Helper()
 		time.Sleep(2*interval + time.Second)
+		// A Degraded or NotReady report still carries the counters.
 		h, err := node.FailClosedHealth()
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrSharedFailClosedDegraded) && !errors.Is(err, ErrSharedFailClosedNotReady) {
 			t.Fatalf("%s: FailClosedHealth: %v", label, err)
 		}
-		t.Logf("%s: state %v ENTRY %d ADMISSION %d attempts %v counters %v", label, h.State, h.Counters[FailClosedRateEntry], h.Counters[FailClosedRateAdmission], h.Attempts, h.Counters)
+		t.Logf("%s: state %v ENTRY %d ADMISSION %d attempts %v counters %v (%v)", label, h.State, h.Counters[FailClosedRateEntry], h.Counters[FailClosedRateAdmission], h.Attempts, h.Counters, err)
 		return h
 	}
 	for _, tc := range []struct {
@@ -250,8 +251,11 @@ func TestSharedNodeRestartLineageAttached(t *testing.T) {
 				if d := after.Counters[FailClosedRateEntry] - before.Counters[FailClosedRateEntry]; d != 0 {
 					t.Fatalf("node 2: ENTRY +%d from tasks of a refused adoption, want 0", d)
 				}
-				t.Logf("RESTART-LINEAGE %s/%s: adoption refused (AdoptionIdentity), ENTRY +0, ADMISSION +%d", name, shape,
-					after.Counters[FailClosedRateAdmission]-before.Counters[FailClosedRateAdmission])
+				admission := after.Counters[FailClosedRateAdmission] - before.Counters[FailClosedRateAdmission]
+				if (tc.mode == fullpolicy.Enforce) != (admission > 0) {
+					t.Fatalf("node 2: ADMISSION +%d (want > 0 only under Strict: its latched route faults the forks of P and Q)", admission)
+				}
+				t.Logf("RESTART-LINEAGE %s/%s: adoption refused (AdoptionIdentity), ENTRY +0, ADMISSION +%d, state %v", name, shape, admission, after.State)
 				return
 			}
 			if err != nil {
